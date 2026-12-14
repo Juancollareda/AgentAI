@@ -1,0 +1,434 @@
+from io import BytesIO
+
+import pandas as pd
+import pytest
+
+from stock_ai.app import create_app
+from stock_ai.inventory import InventoryService
+from stock_ai.model_repository import ModelRepository
+from stock_ai.user_store import UserStore
+
+
+def register_user(client, username="tester"):
+    return client.post(
+        "/auth/register",
+        json={"username": username, "password": "test-password"},
+    )
+
+
+@pytest.fixture
+def authenticated_client(tmp_path):
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    app.config["TESTING"] = True
+    client = app.test_client()
+    assert register_user(client).status_code == 201
+    return client
+
+
+def test_calcular_cantidad_a_pedir():
+    assert InventoryService.calcular_cantidad_a_pedir(stock=10, ventas=5) == 2
+    assert InventoryService.calcular_cantidad_a_pedir(stock=20, ventas=5) == 0
+
+
+def test_generar_datos_cliente_es_estable_entre_ejecuciones():
+    service = InventoryService()
+
+    first = service.generar_datos_cliente("cliente-1")
+    second = service.generar_datos_cliente("cliente-1")
+
+    pd.testing.assert_frame_equal(first, second)
+    assert not first.equals(service.generar_datos_cliente("cliente-2"))
+
+
+def test_informe_incluye_productos_predichos():
+    class FakeModel:
+        def predict(self, features):
+            return [True, False]
+
+    inventario = pd.DataFrame({
+        "producto": ["Mouse", "Teclado"],
+        "stock_actual": [3, 20],
+        "ventas_ultimos_7_dias": [5, 5],
+    })
+
+    informe = InventoryService().obtener_informe_restock(
+        inventario,
+        FakeModel(),
+    )
+
+    assert "Mouse: pedir 9 unidades" in informe
+    assert "Teclado" not in informe
+
+
+def test_informe_sin_sugerencias():
+    class FakeModel:
+        def predict(self, features):
+            return [False]
+
+    inventario = pd.DataFrame({
+        "producto": ["Mouse"],
+        "stock_actual": [20],
+        "ventas_ultimos_7_dias": [5],
+    })
+
+    informe = InventoryService().obtener_informe_restock(
+        inventario,
+        FakeModel(),
+    )
+
+    assert informe == (
+        "No hay productos que necesiten reabastecimiento por el momento."
+    )
+
+
+def test_validar_inventario_normaliza_y_calcula_reabastecimiento():
+    inventario = InventoryService().validar_inventario([
+        {
+            "producto": " Mouse ",
+            "stock_actual": "3",
+            "ventas_ultimos_7_dias": 5,
+        },
+        {
+            "producto": "Teclado",
+            "stock_actual": 20,
+            "ventas_ultimos_7_dias": 5,
+        },
+    ])
+
+    assert inventario["producto"].tolist() == ["Mouse", "Teclado"]
+    assert inventario["reabastecer"].tolist() == [True, False]
+
+
+def test_validar_inventario_rechaza_cantidades_invalidas():
+    with pytest.raises(ValueError, match="entero no negativo"):
+        InventoryService().validar_inventario([
+            {
+                "producto": "Mouse",
+                "stock_actual": -1,
+                "ventas_ultimos_7_dias": 5,
+            }
+        ])
+
+
+def test_leer_archivo_inventario_csv():
+    content = (
+        "producto,stock_actual,ventas_ultimos_7_dias\n"
+        "Mouse,3,5\n"
+    ).encode("utf-8")
+
+    inventory = InventoryService().leer_archivo_inventario(
+        "inventario.csv",
+        content,
+    )
+
+    assert inventory.iloc[0]["producto"] == "Mouse"
+    assert inventory.iloc[0]["reabastecer"]
+
+
+def test_leer_archivo_inventario_xlsx():
+    source = BytesIO()
+    pd.DataFrame({
+        "producto": ["Teclado"],
+        "stock_actual": [20],
+        "ventas_ultimos_7_dias": [5],
+    }).to_excel(source, index=False, engine="openpyxl")
+
+    inventory = InventoryService().leer_archivo_inventario(
+        "inventario.xlsx",
+        source.getvalue(),
+    )
+
+    assert inventory.iloc[0]["producto"] == "Teclado"
+    assert not inventory.iloc[0]["reabastecer"]
+
+
+def test_model_repository_entrena_y_guarda(tmp_path):
+    inventario = pd.DataFrame({
+        "stock_actual": [2, 20, 3, 30],
+        "ventas_ultimos_7_dias": [10, 4, 12, 5],
+        "reabastecer": [True, False, True, False],
+    })
+    repository = ModelRepository(tmp_path)
+
+    model = repository.obtener_modelo_para_cliente("cliente-1", inventario)
+
+    assert (tmp_path / "modelo_cliente-1.pkl").exists()
+    assert len(model.predict(inventario[["stock_actual", "ventas_ultimos_7_dias"]])) == 4
+
+
+def test_model_repository_rechaza_identificador_invalido(tmp_path):
+    repository = ModelRepository(tmp_path)
+
+    try:
+        repository.obtener_modelo_para_cliente("../otro", pd.DataFrame())
+    except ValueError as exc:
+        assert "identificador del cliente" in str(exc)
+    else:
+        raise AssertionError("Se esperaba ValueError para el identificador inválido")
+
+
+def test_route_rechaza_pregunta_vacia(authenticated_client):
+    response = authenticated_client.post(
+        "/preguntar/cliente-1",
+        json={"pregunta": ""},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Falta el campo 'pregunta'."}
+
+
+def test_route_usa_dependencias_inyectadas(tmp_path):
+    class FakeInventoryService:
+        COLUMNAS_INVENTARIO = InventoryService.COLUMNAS_INVENTARIO
+
+        def generar_datos_cliente(self, cliente_id):
+            return pd.DataFrame({
+                "producto": ["Mouse"],
+                "stock_actual": [3],
+                "ventas_ultimos_7_dias": [5],
+                "reabastecer": [True],
+            })
+
+        def obtener_informe_restock(self, df_cliente, model):
+            return "informe de prueba"
+
+    class FakeModelRepository:
+        def validar_cliente_id(self, cliente_id):
+            return None
+
+        def obtener_modelo_para_cliente(self, cliente_id, df_cliente):
+            return object()
+
+        def obtener_modelo_para_usuario(self, user_id):
+            return None
+
+    class FakeResponder:
+        def responder(self, pregunta, informe):
+            assert pregunta == "¿Qué debo reponer?"
+            assert informe == "informe de prueba"
+            return "respuesta de prueba"
+
+    app = create_app(
+        inventory_service=FakeInventoryService(),
+        model_repository=FakeModelRepository(),
+        responder=FakeResponder(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    client = app.test_client()
+    assert register_user(client).status_code == 201
+
+    response = client.post(
+        "/preguntar/cliente-1",
+        json={"pregunta": "¿Qué debo reponer?"},
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["respuesta"] == "respuesta de prueba"
+    assert payload["consulta_id"]
+    assert payload["modelo_personalizado"] is False
+    assert len(client.get("/consultas").get_json()["consultas"]) == 1
+
+
+def test_route_usa_inventario_enviado_por_el_frontend(tmp_path):
+    class FakeInventoryService:
+        COLUMNAS_INVENTARIO = InventoryService.COLUMNAS_INVENTARIO
+
+        def generar_datos_cliente(self, cliente_id):
+            raise AssertionError("No debería generar inventario ficticio.")
+
+        def validar_inventario(self, records):
+            assert records[0]["producto"] == "Mouse"
+            return pd.DataFrame({
+                "producto": ["Mouse"],
+                "stock_actual": [3],
+                "ventas_ultimos_7_dias": [5],
+                "reabastecer": [True],
+            })
+
+        def obtener_informe_restock(self, df_cliente, model):
+            assert model is None
+            return "informe desde inventario cargado"
+
+    class FakeModelRepository:
+        def validar_cliente_id(self, cliente_id):
+            return None
+
+        def obtener_modelo_para_usuario(self, user_id):
+            return None
+
+    class FakeResponder:
+        def responder(self, pregunta, informe):
+            assert informe == "informe desde inventario cargado"
+            return "respuesta con datos cargados"
+
+    app = create_app(
+        inventory_service=FakeInventoryService(),
+        model_repository=FakeModelRepository(),
+        responder=FakeResponder(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    client = app.test_client()
+    assert register_user(client).status_code == 201
+    response = client.post(
+        "/preguntar/cliente-1",
+        json={
+            "pregunta": "¿Qué debo reponer?",
+            "inventario": [{
+                "producto": "Mouse",
+                "stock_actual": 3,
+                "ventas_ultimos_7_dias": 5,
+            }],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["respuesta"] == "respuesta con datos cargados"
+
+
+def test_route_rechaza_inventario_invalido(authenticated_client):
+    response = authenticated_client.post(
+        "/preguntar/cliente-1",
+        json={
+            "pregunta": "¿Qué debo reponer?",
+            "inventario": [{
+                "producto": "Mouse",
+                "stock_actual": -1,
+                "ventas_ultimos_7_dias": 5,
+            }],
+        },
+    )
+
+    assert response.status_code == 400
+    assert "entero no negativo" in response.get_json()["error"]
+
+
+def test_route_carga_y_valida_archivo_csv(authenticated_client):
+    from io import BytesIO
+
+    response = authenticated_client.post(
+        "/inventario/validar",
+        data={
+            "archivo": (
+                BytesIO(
+                    b"producto,stock_actual,ventas_ultimos_7_dias\nMouse,3,5\n"
+                ),
+                "inventario.csv",
+            )
+        },
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "cantidad": 1,
+        "inventario": [{
+            "producto": "Mouse",
+            "stock_actual": 3,
+            "ventas_ultimos_7_dias": 5,
+        }],
+    }
+
+
+def test_login_guarda_password_hash_y_separa_historial(tmp_path):
+    store = UserStore(tmp_path / "users.sqlite3")
+
+    class FakeResponder:
+        def responder(self, pregunta, informe):
+            return f"Respuesta para {pregunta}"
+
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=FakeResponder(),
+        user_store=store,
+    )
+    app.config["TESTING"] = True
+    alice = app.test_client()
+    registration = register_user(alice, "alice")
+    assert registration.status_code == 201
+    assert store.get_user_by_username("alice")["password_hash"] != "test-password"
+
+    consultation = alice.post(
+        "/preguntar/tienda-1",
+        json={
+            "pregunta": "¿Qué repongo?",
+            "inventario": [{
+                "producto": "Mouse",
+                "stock_actual": 2,
+                "ventas_ultimos_7_dias": 10,
+            }],
+        },
+    )
+    assert consultation.status_code == 200
+    assert consultation.get_json()["consulta_id"]
+
+    bob = app.test_client()
+    assert register_user(bob, "bob").status_code == 201
+    assert bob.get("/consultas").get_json() == {"consultas": []}
+    assert len(alice.get("/consultas").get_json()["consultas"]) == 1
+
+
+def test_feedback_entrena_modelo_independiente_del_usuario(tmp_path):
+    class FakeResponder:
+        def responder(self, pregunta, informe):
+            return "Respuesta de prueba"
+
+    model_repository = ModelRepository(tmp_path / "models")
+    app = create_app(
+        model_repository=model_repository,
+        responder=FakeResponder(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    app.config["TESTING"] = True
+    client = app.test_client()
+    assert register_user(client, "alice").status_code == 201
+
+    for index in range(model_repository.MIN_FEEDBACK_FOR_TRAINING):
+        consultation = client.post(
+            "/preguntar/tienda-1",
+            json={
+                "pregunta": "¿Repongo este producto?",
+                "inventario": [{
+                    "producto": f"Producto {index}",
+                    "stock_actual": index + 1,
+                    "ventas_ultimos_7_dias": 30 - index,
+                }],
+            },
+        ).get_json()
+        should_restock = index % 2 == 0
+        feedback = client.post(
+            f"/consultas/{consultation['consulta_id']}/feedback",
+            json={
+                "items": [{
+                    "index": 0,
+                    "should_restock": should_restock,
+                    "cantidad_reponer": 5 if should_restock else 0,
+                }],
+            },
+        )
+
+    assert feedback.status_code == 200
+    assert feedback.get_json() == {
+        "feedback_count": model_repository.MIN_FEEDBACK_FOR_TRAINING,
+        "model_trained": True,
+        "quantity_model_trained": True,
+        "training_threshold": model_repository.MIN_FEEDBACK_FOR_TRAINING,
+    }
+
+    user_id = client.get("/auth/me").get_json()["user"]["id"]
+    personal_model = model_repository.obtener_modelo_para_usuario(user_id)
+    assert personal_model is not None
+
+    inventory = InventoryService().validar_inventario([{
+        "producto": "Producto 0",
+        "stock_actual": 1,
+        "ventas_ultimos_7_dias": 30,
+    }])
+    report = InventoryService().obtener_informe_restock(
+        inventory,
+        personal_model,
+    )
+    assert "Producto 0: pedir 5 unidades" in report
