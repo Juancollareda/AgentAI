@@ -451,6 +451,28 @@ def test_configura_cookies_para_frontend_en_sitio_distinto(
     assert app.config["SESSION_COOKIE_SECURE"] is True
 
 
+def test_cors_permite_alias_localhost_del_frontend(monkeypatch, tmp_path):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGIN",
+        "http://127.0.0.1:5173, http://localhost:5173",
+    )
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=object(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+
+    response = app.test_client().get(
+        "/health",
+        headers={"Origin": "http://localhost:5173"},
+    )
+
+    assert response.headers["Access-Control-Allow-Origin"] == (
+        "http://localhost:5173"
+    )
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
+
+
 def test_seed_demo_entrena_perfiles_independientes(monkeypatch, tmp_path):
     monkeypatch.setenv("DEMO_MODE", "true")
     user_store = UserStore(tmp_path / "users.sqlite3")

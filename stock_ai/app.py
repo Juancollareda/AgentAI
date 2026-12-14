@@ -51,13 +51,19 @@ def create_app(
             "SESSION_COOKIE_SECURE debe ser true cuando "
             "SESSION_COOKIE_SAMESITE es None."
         )
+    frontend_origins = [
+        origin.strip()
+        for origin in os.getenv(
+            "FRONTEND_ORIGIN",
+            "http://127.0.0.1:5173,http://localhost:5173",
+        ).split(",")
+        if origin.strip()
+    ]
 
     CORS(
         app,
         supports_credentials=True,
-        origins=[
-            os.getenv("FRONTEND_ORIGIN", "http://127.0.0.1:5173"),
-        ],
+        origins=frontend_origins,
     )
     app.config.update(
         SECRET_KEY=os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32),
