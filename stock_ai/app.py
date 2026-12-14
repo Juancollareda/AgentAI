@@ -7,6 +7,7 @@ from flask import Flask, jsonify, request, session
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from stock_ai.demo_seed import seed_demo_users
 from stock_ai.gemini_responder import GeminiResponder
 from stock_ai.inventory import InventoryService
 from stock_ai.model_repository import ModelRepository
@@ -30,6 +31,27 @@ def create_app(
     user_store=None,
 ):
     app = Flask(__name__)
+    demo_mode = os.getenv("DEMO_MODE", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    session_cookie_samesite = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+    if session_cookie_samesite not in {"Lax", "Strict", "None"}:
+        raise ValueError(
+            "SESSION_COOKIE_SAMESITE debe ser Lax, Strict o None."
+        )
+    session_cookie_secure = os.getenv(
+        "SESSION_COOKIE_SECURE",
+        "false",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if session_cookie_samesite == "None" and not session_cookie_secure:
+        raise ValueError(
+            "SESSION_COOKIE_SECURE debe ser true cuando "
+            "SESSION_COOKIE_SAMESITE es None."
+        )
+
     CORS(
         app,
         supports_credentials=True,
@@ -41,7 +63,8 @@ def create_app(
         SECRET_KEY=os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32),
         MAX_CONTENT_LENGTH=5 * 1024 * 1024,
         SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SAMESITE=session_cookie_samesite,
+        SESSION_COOKIE_SECURE=session_cookie_secure,
     )
 
     inventory_service = inventory_service or InventoryService()
@@ -75,6 +98,14 @@ def create_app(
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
+
+    @app.post("/demo/seed")
+    def crear_usuarios_demo():
+        if not demo_mode:
+            return jsonify({"error": "La generación de demo está desactivada."}), 404
+        return jsonify({
+            "accounts": seed_demo_users(user_store, model_repository),
+        })
 
     @app.post("/auth/register")
     def register():

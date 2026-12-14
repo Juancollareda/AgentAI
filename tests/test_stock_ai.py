@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from stock_ai.app import create_app
+from stock_ai.demo_seed import DEMO_PROFILES
 from stock_ai.inventory import InventoryService
 from stock_ai.model_repository import ModelRepository
 from stock_ai.user_store import UserStore
@@ -432,3 +433,86 @@ def test_feedback_entrena_modelo_independiente_del_usuario(tmp_path):
         personal_model,
     )
     assert "Producto 0: pedir 5 unidades" in report
+
+
+def test_configura_cookies_para_frontend_en_sitio_distinto(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("SESSION_COOKIE_SAMESITE", "None")
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=object(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+
+    assert app.config["SESSION_COOKIE_SAMESITE"] == "None"
+    assert app.config["SESSION_COOKIE_SECURE"] is True
+
+
+def test_seed_demo_entrena_perfiles_independientes(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEMO_MODE", "true")
+    user_store = UserStore(tmp_path / "users.sqlite3")
+    model_repository = ModelRepository(tmp_path / "models")
+    app = create_app(
+        model_repository=model_repository,
+        responder=object(),
+        user_store=user_store,
+    )
+    client = app.test_client()
+
+    response = client.post("/demo/seed")
+    accounts = response.get_json()["accounts"]
+    assert response.status_code == 200
+    assert len(accounts) == len(DEMO_PROFILES)
+    assert all(account["status"] == "created" for account in accounts)
+    assert all(account["feedback_count"] == 400 for account in accounts)
+    assert all(account["quantity_model_trained"] for account in accounts)
+
+    inventory = InventoryService().validar_inventario([{
+        "producto": "Producto demo 01",
+        "stock_actual": 15,
+        "ventas_ultimos_7_dias": 20,
+    }])
+    predictions = {}
+    for profile in DEMO_PROFILES:
+        user = user_store.get_user_by_username(profile["username"])
+        model = model_repository.obtener_modelo_para_usuario(user["id"])
+        features = inventory[
+            ["producto", "stock_actual", "ventas_ultimos_7_dias"]
+        ]
+        predictions[profile["username"]] = bool(
+            model["restock"].predict(features)[0]
+        )
+
+    assert predictions["demo_anticipado"] is True
+    assert predictions["demo_equilibrado"] is True
+    assert predictions["demo_conservador"] is False
+    assert all(
+        client.post("/auth/login", json={
+            "username": profile["username"],
+            "password": "demo1234",
+        }).status_code == 200
+        for profile in DEMO_PROFILES
+    )
+    assert all(
+        account["status"] == "skipped"
+        for account in client.post("/demo/seed").get_json()["accounts"]
+    )
+
+
+def test_seed_demo_endpoint_desactivado_por_defecto(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEMO_MODE", "false")
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=object(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+
+    response = app.test_client().post("/demo/seed")
+
+    assert response.status_code == 404
+    assert response.get_json() == {
+        "error": "La generación de demo está desactivada.",
+    }
