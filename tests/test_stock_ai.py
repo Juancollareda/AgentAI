@@ -62,6 +62,15 @@ def test_informe_incluye_productos_predichos():
 
     assert "Mouse: pedir 9 unidades" in informe
     assert "Teclado" not in informe
+    assert InventoryService().obtener_recomendaciones_restock(
+        inventario,
+        FakeModel(),
+    ) == [{
+        "producto": "Mouse",
+        "stock_actual": 3,
+        "ventas_ultimos_7_dias": 5,
+        "cantidad_reponer": 9,
+    }]
 
 
 def test_informe_sin_sugerencias():
@@ -193,8 +202,21 @@ def test_route_usa_dependencias_inyectadas(tmp_path):
                 "reabastecer": [True],
             })
 
-        def obtener_informe_restock(self, df_cliente, model):
+        def obtener_informe_restock(
+            self,
+            df_cliente,
+            model,
+            recomendaciones=None,
+        ):
             return "informe de prueba"
+
+        def obtener_recomendaciones_restock(self, df_cliente, model):
+            return [{
+                "producto": "Mouse",
+                "stock_actual": 3,
+                "ventas_ultimos_7_dias": 5,
+                "cantidad_reponer": 9,
+            }]
 
     class FakeModelRepository:
         def validar_cliente_id(self, cliente_id):
@@ -231,6 +253,16 @@ def test_route_usa_dependencias_inyectadas(tmp_path):
     assert payload["respuesta"] == "respuesta de prueba"
     assert payload["consulta_id"]
     assert payload["modelo_personalizado"] is False
+    assert payload["analisis_modelo"] == {
+        "modelo": "regla_base",
+        "productos_analizados": 1,
+        "recomendaciones": [{
+            "producto": "Mouse",
+            "stock_actual": 3,
+            "ventas_ultimos_7_dias": 5,
+            "cantidad_reponer": 9,
+        }],
+    }
     assert len(client.get("/consultas").get_json()["consultas"]) == 1
 
 
@@ -250,9 +282,23 @@ def test_route_usa_inventario_enviado_por_el_frontend(tmp_path):
                 "reabastecer": [True],
             })
 
-        def obtener_informe_restock(self, df_cliente, model):
+        def obtener_informe_restock(
+            self,
+            df_cliente,
+            model,
+            recomendaciones=None,
+        ):
             assert model is None
             return "informe desde inventario cargado"
+
+        def obtener_recomendaciones_restock(self, df_cliente, model):
+            assert model is None
+            return [{
+                "producto": "Mouse",
+                "stock_actual": 3,
+                "ventas_ultimos_7_dias": 5,
+                "cantidad_reponer": 9,
+            }]
 
     class FakeModelRepository:
         def validar_cliente_id(self, cliente_id):
@@ -372,6 +418,78 @@ def test_login_guarda_password_hash_y_separa_historial(tmp_path):
     assert len(alice.get("/consultas").get_json()["consultas"]) == 1
 
 
+def test_decision_history_is_scoped_to_user_and_includes_feedback(tmp_path):
+    class FakeResponder:
+        def responder(self, pregunta, informe):
+            return "Respuesta de prueba"
+
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=FakeResponder(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    app.config["TESTING"] = True
+    alice = app.test_client()
+    assert register_user(alice, "alice").status_code == 201
+    consultation = alice.post(
+        "/preguntar/tienda-1",
+        json={
+            "pregunta": "¿Repongo el Mouse?",
+            "inventario": [
+                {
+                    "producto": "Mouse",
+                    "stock_actual": 2,
+                    "ventas_ultimos_7_dias": 10,
+                },
+                {
+                    "producto": "Teclado",
+                    "stock_actual": 20,
+                    "ventas_ultimos_7_dias": 3,
+                },
+            ],
+        },
+    ).get_json()
+    alice.post(
+        f"/consultas/{consultation['consulta_id']}/feedback",
+        json={
+            "items": [
+                {
+                    "index": 0,
+                    "should_restock": True,
+                    "cantidad_reponer": 8,
+                },
+                {
+                    "index": 1,
+                    "should_restock": False,
+                    "cantidad_reponer": 0,
+                },
+            ],
+        },
+    )
+
+    response = alice.get("/decisiones").get_json()
+    assert response["total"] == 2
+    decisions = {item["producto"]: item for item in response["decisiones"]}
+    assert decisions["Mouse"]["should_restock"] is True
+    assert decisions["Mouse"]["cantidad_reponer"] == 8
+    assert decisions["Mouse"]["question"] == "¿Repongo el Mouse?"
+    assert decisions["Mouse"]["created_at"]
+    assert decisions["Teclado"]["should_restock"] is False
+    assert len(alice.get(
+        "/decisiones?q=Mouse&decision=reponer"
+    ).get_json()["decisiones"]) == 1
+    assert len(alice.get(
+        "/decisiones?decision=no_reponer"
+    ).get_json()["decisiones"]) == 1
+
+    bob = app.test_client()
+    assert register_user(bob, "bob").status_code == 201
+    assert bob.get("/decisiones").get_json() == {
+        "decisiones": [],
+        "total": 0,
+    }
+
+
 def test_feedback_entrena_modelo_independiente_del_usuario(tmp_path):
     class FakeResponder:
         def responder(self, pregunta, informe):
@@ -386,6 +504,9 @@ def test_feedback_entrena_modelo_independiente_del_usuario(tmp_path):
     app.config["TESTING"] = True
     client = app.test_client()
     assert register_user(client, "alice").status_code == 201
+    initial_user = client.get("/auth/me").get_json()["user"]
+    assert initial_user["model_trained"] is False
+    assert initial_user["quantity_model_trained"] is False
 
     for index in range(model_repository.MIN_FEEDBACK_FOR_TRAINING):
         consultation = client.post(
@@ -420,6 +541,9 @@ def test_feedback_entrena_modelo_independiente_del_usuario(tmp_path):
     }
 
     user_id = client.get("/auth/me").get_json()["user"]["id"]
+    trained_user = client.get("/auth/me").get_json()["user"]
+    assert trained_user["model_trained"] is True
+    assert trained_user["quantity_model_trained"] is True
     personal_model = model_repository.obtener_modelo_para_usuario(user_id)
     assert personal_model is not None
 
@@ -518,6 +642,21 @@ def test_seed_demo_entrena_perfiles_independientes(monkeypatch, tmp_path):
         }).status_code == 200
         for profile in DEMO_PROFILES
     )
+    assert client.post("/auth/login", json={
+        "username": "demo_anticipado",
+        "password": "demo1234",
+    }).status_code == 200
+    demo_history = client.get("/decisiones").get_json()
+    demo_decisions = demo_history["decisiones"]
+    assert len(demo_decisions) == 50
+    assert demo_history["total"] == 400
+    assert demo_decisions[0]["question"].startswith("Datos sintéticos")
+    assert demo_decisions[0]["created_at"]
+    next_page = client.get("/decisiones?offset=50").get_json()["decisiones"]
+    assert len(next_page) == 50
+    assert not {
+        decision["id"] for decision in demo_decisions
+    }.intersection(decision["id"] for decision in next_page)
     assert all(
         account["status"] == "skipped"
         for account in client.post("/demo/seed").get_json()["accounts"]

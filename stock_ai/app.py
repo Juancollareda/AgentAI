@@ -87,13 +87,14 @@ def create_app(
         if user is None:
             return None
         feedback_count = user_store.get_feedback_count(user["id"])
+        model = model_repository.obtener_modelo_para_usuario(user["id"])
         return {
             "id": user["id"],
             "username": user["username"],
             "feedback_count": feedback_count,
-            "model_trained": (
-                model_repository.obtener_modelo_para_usuario(user["id"])
-                is not None
+            "model_trained": model is not None,
+            "quantity_model_trained": (
+                isinstance(model, dict) and model.get("quantity") is not None
             ),
         }
 
@@ -191,6 +192,39 @@ def create_app(
             "consultas": user_store.list_consultations(session["user_id"]),
         })
 
+    @app.get("/decisiones")
+    @login_required
+    def decisiones():
+        decision_filter = request.args.get("decision", "all")
+        if decision_filter not in {"all", "reponer", "no_reponer"}:
+            return jsonify({"error": "El filtro de decisión no es válido."}), 400
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except ValueError:
+            return jsonify({"error": "El desplazamiento debe ser un entero."}), 400
+        if offset < 0:
+            return jsonify({"error": "El desplazamiento no puede ser negativo."}), 400
+
+        search = request.args.get("q", "").strip()
+        if len(search) > 100:
+            return jsonify({"error": "La búsqueda no puede superar 100 caracteres."}), 400
+        should_restock = (
+            True if decision_filter == "reponer"
+            else False if decision_filter == "no_reponer"
+            else None
+        )
+        decisions, total = user_store.list_decisions(
+            session["user_id"],
+            search=search,
+            decision=should_restock,
+            limit=50,
+            offset=offset,
+        )
+        return jsonify({
+            "decisiones": decisions,
+            "total": total,
+        })
+
     @app.post("/inventario/validar")
     @login_required
     def validar_archivo_inventario():
@@ -239,7 +273,15 @@ def create_app(
 
         user_id = session["user_id"]
         model = model_repository.obtener_modelo_para_usuario(user_id)
-        info = inventory_service.obtener_informe_restock(df_cliente, model)
+        recomendaciones = inventory_service.obtener_recomendaciones_restock(
+            df_cliente,
+            model,
+        )
+        info = inventory_service.obtener_informe_restock(
+            df_cliente,
+            model,
+            recomendaciones,
+        )
         respuesta = responder.responder(pregunta.strip(), info)
         inventory_records = df_cliente[
             list(inventory_service.COLUMNAS_INVENTARIO)
@@ -256,6 +298,11 @@ def create_app(
             "respuesta": respuesta,
             "consulta_id": consultation_id,
             "modelo_personalizado": model is not None,
+            "analisis_modelo": {
+                "modelo": "personal" if model is not None else "regla_base",
+                "productos_analizados": len(df_cliente),
+                "recomendaciones": recomendaciones,
+            },
         })
 
     @app.post("/consultas/<int:consultation_id>/feedback")

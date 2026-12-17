@@ -155,6 +155,58 @@ class UserStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_decisions(
+        self,
+        user_id,
+        search="",
+        decision=None,
+        limit=50,
+        offset=0,
+    ):
+        conditions = ["f.user_id = ?"]
+        params = [user_id]
+        if search:
+            conditions.append(
+                "(instr(lower(f.producto), lower(?)) > 0 "
+                "OR instr(lower(c.question), lower(?)) > 0)"
+            )
+            params.extend((search, search))
+        if decision is not None:
+            conditions.append("f.should_restock = ?")
+            params.append(int(decision))
+        where_clause = " AND ".join(conditions)
+
+        with self._connect() as connection:
+            total = connection.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM feedback f
+                JOIN consultations c
+                    ON c.id = f.consultation_id AND c.user_id = f.user_id
+                WHERE {where_clause}
+                """,
+                params,
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"""
+                SELECT f.id, f.consultation_id, c.question, f.producto,
+                    f.stock_actual, f.ventas_ultimos_7_dias, f.should_restock,
+                    f.cantidad_reponer, f.created_at
+                FROM feedback f
+                JOIN consultations c
+                    ON c.id = f.consultation_id AND c.user_id = f.user_id
+                WHERE {where_clause}
+                ORDER BY f.created_at DESC, f.id DESC
+                LIMIT ?
+                OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+        decisions = [dict(row) for row in rows]
+        for decision in decisions:
+            decision["should_restock"] = bool(decision["should_restock"])
+        return decisions, total
+
     def save_feedback(self, user_id, consultation_id, items):
         if not isinstance(items, list) or not items:
             raise ValueError("Selecciona al menos una decisión para guardar.")

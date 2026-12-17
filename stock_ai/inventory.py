@@ -146,7 +146,7 @@ class InventoryService:
         proyeccion = int(ventas * 2 * 1.2)
         return max(0, proyeccion - stock)
 
-    def obtener_informe_restock(self, df_cliente, model):
+    def obtener_recomendaciones_restock(self, df_cliente, model):
         if model is None:
             predicciones = np.asarray(df_cliente["reabastecer"], dtype=bool)
             predicciones_cantidad = None
@@ -166,14 +166,9 @@ class InventoryService:
                 if quantity_model is not None
                 else None
             )
-        sugerencias = df_cliente.loc[predicciones]
-
-        if sugerencias.empty:
-            return "No hay productos que necesiten reabastecimiento por el momento."
-
-        detalles = "📦 Productos sugeridos para reabastecer:\n"
-        positions = np.flatnonzero(predicciones)
-        for position, (_, row) in zip(positions, sugerencias.iterrows()):
+        recomendaciones = []
+        for position in np.flatnonzero(predicciones):
+            row = df_cliente.iloc[position]
             if predicciones_cantidad is None:
                 cantidad = self.calcular_cantidad_a_pedir(
                     row["stock_actual"],
@@ -181,9 +176,28 @@ class InventoryService:
                 )
             else:
                 cantidad = max(1, int(round(predicciones_cantidad[position])))
+            recomendaciones.append({
+                "producto": str(row["producto"]),
+                "stock_actual": int(row["stock_actual"]),
+                "ventas_ultimos_7_dias": int(row["ventas_ultimos_7_dias"]),
+                "cantidad_reponer": int(cantidad),
+            })
+        return recomendaciones
+
+    def obtener_informe_restock(self, df_cliente, model, recomendaciones=None):
+        if recomendaciones is None:
+            recomendaciones = self.obtener_recomendaciones_restock(
+                df_cliente,
+                model,
+            )
+        if not recomendaciones:
+            return "No hay productos que necesiten reabastecimiento por el momento."
+
+        detalles = "📦 Productos sugeridos para reabastecer:\n"
+        for item in recomendaciones:
             detalles += (
-                f"- {row['producto']}: pedir {cantidad} unidades "
-                f"(stock: {row['stock_actual']}, "
-                f"ventas: {row['ventas_ultimos_7_dias']})\n"
+                f"- {item['producto']}: pedir {item['cantidad_reponer']} unidades "
+                f"(stock: {item['stock_actual']}, "
+                f"ventas: {item['ventas_ultimos_7_dias']})\n"
             )
         return detalles
