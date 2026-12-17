@@ -12,6 +12,7 @@ DEMO_PROFILES = (
         "username": "demo_anticipado",
         "password": "demo1234",
         "name": "Anticipado",
+        "plan": "premium",
         "restock_coverage": 1.5,
         "target_coverage": 2.8,
     },
@@ -19,6 +20,7 @@ DEMO_PROFILES = (
         "username": "demo_equilibrado",
         "password": "demo1234",
         "name": "Equilibrado",
+        "plan": "free",
         "restock_coverage": 1.0,
         "target_coverage": 2.0,
     },
@@ -26,6 +28,7 @@ DEMO_PROFILES = (
         "username": "demo_conservador",
         "password": "demo1234",
         "name": "Conservador",
+        "plan": "free",
         "restock_coverage": 0.5,
         "target_coverage": 1.25,
     },
@@ -84,6 +87,7 @@ def seed_demo_users(user_store, model_repository):
                     "status": "conflict",
                 })
                 continue
+            user_store.set_user_plan(user["id"], profile["plan"])
             existing_model = model_repository.obtener_modelo_para_usuario(
                 user["id"]
             )
@@ -91,6 +95,7 @@ def seed_demo_users(user_store, model_repository):
                 results.append({
                     "username": profile["username"],
                     "password": profile["password"],
+                    "plan": profile["plan"],
                     "status": "skipped",
                     "feedback_count": user_store.get_feedback_count(user["id"]),
                     "model_trained": True,
@@ -105,6 +110,7 @@ def seed_demo_users(user_store, model_repository):
             user = user_store.create_user(
                 profile["username"],
                 generate_password_hash(profile["password"]),
+                plan=profile["plan"],
             )
         inventory, feedback = _synthetic_examples(profile)
         consultation_id = user_store.save_consultation(
@@ -134,6 +140,7 @@ def seed_demo_users(user_store, model_repository):
         results.append({
             "username": profile["username"],
             "password": profile["password"],
+            "plan": profile["plan"],
             "status": "created",
             "feedback_count": feedback_count,
             "model_trained": training["trained"],
@@ -168,7 +175,8 @@ def main():
             continue
         action = "Ya estaba creado" if result["status"] == "skipped" else "Creado"
         print(
-            f"{action} {result['username']} / {result['password']} - "
+            f"{action} {result['username']} / {result['password']} "
+            f"({result['plan']}) - "
             f"{result['feedback_count']} decisiones; "
             f"modelo de reposición y cantidades entrenados."
         )

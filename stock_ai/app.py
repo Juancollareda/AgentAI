@@ -91,6 +91,7 @@ def create_app(
         return {
             "id": user["id"],
             "username": user["username"],
+            "plan": user["plan"],
             "feedback_count": feedback_count,
             "model_trained": model is not None,
             "quantity_model_trained": (
@@ -195,6 +196,10 @@ def create_app(
     @app.get("/decisiones")
     @login_required
     def decisiones():
+        user = current_user()
+        if user is None:
+            session.clear()
+            return jsonify({"error": "La sesión ya no es válida."}), 401
         decision_filter = request.args.get("decision", "all")
         if decision_filter not in {"all", "reponer", "no_reponer"}:
             return jsonify({"error": "El filtro de decisión no es válido."}), 400
@@ -208,6 +213,16 @@ def create_app(
         search = request.args.get("q", "").strip()
         if len(search) > 100:
             return jsonify({"error": "La búsqueda no puede superar 100 caracteres."}), 400
+        is_premium = user["plan"] == "premium"
+        if not is_premium and (
+            search or decision_filter != "all" or offset != 0
+        ):
+            return jsonify({
+                "error": (
+                    "La búsqueda, los filtros y el historial completo "
+                    "están disponibles en Premium."
+                )
+            }), 403
         should_restock = (
             True if decision_filter == "reponer"
             else False if decision_filter == "no_reponer"
@@ -217,7 +232,7 @@ def create_app(
             session["user_id"],
             search=search,
             decision=should_restock,
-            limit=50,
+            limit=50 if is_premium else 20,
             offset=offset,
         )
         return jsonify({

@@ -1,4 +1,5 @@
 from io import BytesIO
+import sqlite3
 
 import pandas as pd
 import pytest
@@ -15,6 +16,50 @@ def register_user(client, username="tester"):
         "/auth/register",
         json={"username": username, "password": "test-password"},
     )
+
+
+def test_existing_users_migrate_to_free_plan(tmp_path):
+    database_path = tmp_path / "legacy-users.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO users (username, password_hash, created_at) "
+            "VALUES (?, ?, ?)",
+            ("legacy", "hash", "2025-01-01T00:00:00+00:00"),
+        )
+
+    user = UserStore(database_path).get_user_by_username("legacy")
+
+    assert user["plan"] == "free"
+
+
+def test_registration_cannot_self_assign_premium_plan(tmp_path):
+    app = create_app(
+        model_repository=ModelRepository(tmp_path / "models"),
+        responder=object(),
+        user_store=UserStore(tmp_path / "users.sqlite3"),
+    )
+    client = app.test_client()
+    response = client.post(
+        "/auth/register",
+        json={
+            "username": "new-user",
+            "password": "test-password",
+            "plan": "premium",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.get_json()["user"]["plan"] == "free"
 
 
 @pytest.fixture
@@ -396,6 +441,7 @@ def test_login_guarda_password_hash_y_separa_historial(tmp_path):
     alice = app.test_client()
     registration = register_user(alice, "alice")
     assert registration.status_code == 201
+    assert registration.get_json()["user"]["plan"] == "free"
     assert store.get_user_by_username("alice")["password_hash"] != "test-password"
 
     consultation = alice.post(
@@ -423,14 +469,17 @@ def test_decision_history_is_scoped_to_user_and_includes_feedback(tmp_path):
         def responder(self, pregunta, informe):
             return "Respuesta de prueba"
 
+    user_store = UserStore(tmp_path / "users.sqlite3")
     app = create_app(
         model_repository=ModelRepository(tmp_path / "models"),
         responder=FakeResponder(),
-        user_store=UserStore(tmp_path / "users.sqlite3"),
+        user_store=user_store,
     )
     app.config["TESTING"] = True
     alice = app.test_client()
     assert register_user(alice, "alice").status_code == 201
+    alice_id = user_store.get_user_by_username("alice")["id"]
+    user_store.set_user_plan(alice_id, "premium")
     consultation = alice.post(
         "/preguntar/tienda-1",
         json={
@@ -615,6 +664,13 @@ def test_seed_demo_entrena_perfiles_independientes(monkeypatch, tmp_path):
     assert all(account["status"] == "created" for account in accounts)
     assert all(account["feedback_count"] == 400 for account in accounts)
     assert all(account["quantity_model_trained"] for account in accounts)
+    assert {
+        account["username"]: account["plan"] for account in accounts
+    } == {
+        "demo_anticipado": "premium",
+        "demo_equilibrado": "free",
+        "demo_conservador": "free",
+    }
 
     inventory = InventoryService().validar_inventario([{
         "producto": "Producto demo 01",
@@ -657,10 +713,24 @@ def test_seed_demo_entrena_perfiles_independientes(monkeypatch, tmp_path):
     assert not {
         decision["id"] for decision in demo_decisions
     }.intersection(decision["id"] for decision in next_page)
-    assert all(
-        account["status"] == "skipped"
-        for account in client.post("/demo/seed").get_json()["accounts"]
-    )
+    assert client.post("/auth/login", json={
+        "username": "demo_equilibrado",
+        "password": "demo1234",
+    }).status_code == 200
+    free_history = client.get("/decisiones").get_json()
+    assert len(free_history["decisiones"]) == 20
+    assert free_history["total"] == 400
+    assert client.get("/decisiones?q=Producto").status_code == 403
+    assert client.get("/decisiones?offset=20").status_code == 403
+    skipped_accounts = client.post("/demo/seed").get_json()["accounts"]
+    assert all(account["status"] == "skipped" for account in skipped_accounts)
+    assert {
+        account["username"]: account["plan"] for account in skipped_accounts
+    } == {
+        "demo_anticipado": "premium",
+        "demo_equilibrado": "free",
+        "demo_conservador": "free",
+    }
 
 
 def test_seed_demo_endpoint_desactivado_por_defecto(monkeypatch, tmp_path):

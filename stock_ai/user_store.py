@@ -37,7 +37,9 @@ class UserStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'free'
+                        CHECK (plan IN ('free', 'premium'))
                 );
                 CREATE TABLE IF NOT EXISTS consultations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,6 +70,14 @@ class UserStore:
                     ON feedback(user_id);
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(users)")
+            }
+            if "plan" not in columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'"
+                )
 
     @staticmethod
     def _now():
@@ -82,25 +92,39 @@ class UserStore:
             "username": row["username"],
             "password_hash": row["password_hash"],
             "created_at": row["created_at"],
+            "plan": row["plan"],
         }
 
-    def create_user(self, username, password_hash):
+    def create_user(self, username, password_hash, plan="free"):
+        if not isinstance(plan, str) or plan not in {"free", "premium"}:
+            raise ValueError("El plan debe ser free o premium.")
         try:
             with self._connect() as connection:
                 cursor = connection.execute(
-                    "INSERT INTO users (username, password_hash, created_at) "
-                    "VALUES (?, ?, ?)",
-                    (username, password_hash, self._now()),
+                    "INSERT INTO users (username, password_hash, created_at, plan) "
+                    "VALUES (?, ?, ?, ?)",
+                    (username, password_hash, self._now(), plan),
                 )
                 user_id = cursor.lastrowid
         except sqlite3.IntegrityError as exc:
             raise UsernameTakenError("Ese nombre de usuario ya existe.") from exc
         return self.get_user_by_id(user_id)
 
+    def set_user_plan(self, user_id, plan):
+        if not isinstance(plan, str) or plan not in {"free", "premium"}:
+            raise ValueError("El plan debe ser free o premium.")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET plan = ? WHERE id = ?",
+                (plan, user_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("No se encontró el usuario para actualizar su plan.")
+
     def get_user_by_id(self, user_id):
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT id, username, password_hash, created_at "
+                "SELECT id, username, password_hash, created_at, plan "
                 "FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
@@ -109,7 +133,7 @@ class UserStore:
     def get_user_by_username(self, username):
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT id, username, password_hash, created_at "
+                "SELECT id, username, password_hash, created_at, plan "
                 "FROM users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
